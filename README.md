@@ -1,41 +1,41 @@
 # macOS Bluetooth proxy for ESPHome
 
-Use a Mac's built-in Bluetooth Low Energy radio as a Home Assistant Bluetooth
-proxy. The ESPHome host process starts a local Python/Bleak helper that uses
-CoreBluetooth to scan for advertisements and make active GATT connections.
+[![Tests](https://github.com/fhedberg/esphome-macos-bluetooth/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/fhedberg/esphome-macos-bluetooth/actions/workflows/test.yml)
+[Release notes](CHANGELOG.md) · [Development](CONTRIBUTING.md) · [License](LICENSE)
 
-**Tested on a MacBook Air with Home Assistant and an Oral-B iO toothbrush.**
-Home Assistant received live brushing updates through the Mac, discovered GATT
-services, read battery and pressure, and reconnected using cached services.
-After each poll the proxy released the connection slot and resumed scanning.
+Use a Mac's built-in Bluetooth Low Energy radio as a Home Assistant Bluetooth
+proxy. The native ESPHome host process starts a Python helper that uses Bleak
+and CoreBluetooth to forward advertisements and connect to nearby BLE devices.
+This is an independent external component. It requires no ESPHome fork.
+
+> [!WARNING]
+> The [example](examples/macbook-air.yaml) exposes an **unencrypted,
+> unauthenticated API** on TCP port `6053`. Anyone who can reach it can
+> initiate Bluetooth connections and writes. Use it only on a trusted network
+> and restrict access to Home Assistant. For other deployments, configure
+> [ESPHome API encryption](https://esphome.io/components/api/#configuration-variables).
+
+## Hardware validation
+
+With a MacBook Air as the proxy, Home Assistant received live brushing updates
+from an Oral-B iO toothbrush, discovered GATT services, read battery and pressure,
+and reconnected using cached services. After each poll the proxy released the
+connection slot and resumed scanning.
 
 The test used macOS 27.0.1, Python 3.14.7, Bleak 3.1.0, ESPHome 2027.1.0-dev
-and Home Assistant Core 2026.12.3. See [validation](#development-and-validation)
+and Home Assistant Core 2026.12.3. See [validation](CONTRIBUTING.md#test-coverage)
 for the operations tested with simulated devices and the remaining hardware checks.
 
-## External components only
+## Run on your Mac
 
-No ESPHome fork or installation patch is required. The bundle includes
-`host_ble` and companion overrides for `ble_device_base`,
-`bluetooth_connection`, and `bluetooth_proxy`. These register the host scanner
-and GATT backend in ESPHome's existing Bluetooth interfaces. They are necessary
-because upstream currently has no host Bluetooth backend.
-
-The companion components are based on the exact upstream commit recorded in
-[UPSTREAM.json](UPSTREAM.json). Install the pinned requirements. This project
-uses an upstream development snapshot and depends on its Bluetooth interfaces.
-
-## Run on your MacBook Air
-
-Use Python 3.12 or later within ESPHome's supported range, and Apple's Command
-Line Tools (`xcode-select --install` if they are missing). Run natively on macOS.
-Docker on macOS does not provide this CoreBluetooth access.
-
-For a new checkout, install the dependencies first. Wait for the install to
-finish and check that all dependencies are present.
+Use Python 3.12–3.15 (tested with 3.14) and Apple's Command Line Tools
+(`xcode-select --install`).
+Run natively on macOS. Docker on macOS does not provide this CoreBluetooth
+access. Install the pinned requirements, which include a development snapshot
+of ESPHome. Other ESPHome releases may have incompatible Bluetooth interfaces.
 
 ```bash
-git clone git@github.com:fhedberg/esphome-macos-bluetooth.git
+git clone --branch v0.1.0 --depth 1 https://github.com/fhedberg/esphome-macos-bluetooth.git
 cd esphome-macos-bluetooth
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
@@ -49,18 +49,16 @@ using it. Press Ctrl+C to stop.
 .venv/bin/esphome run examples/macbook-air.yaml
 ```
 
-The example uses an unencrypted API without authentication. Use it only on a
-trusted network. Anyone who can reach the API can access the proxy, including
-its GATT operations. The example's locally administered `host.mac_address`
-identifies the ESPHome node. Choose a different value for each additional Mac.
-CoreBluetooth keeps the controller's hardware address private.
-
 Approve Bluetooth access for the launching Terminal/Python application when
 macOS asks. Keep Bluetooth enabled and the Mac awake. Look for
 `Bluetooth scanner running` and `Bluetooth helper ready` in the logs.
 In Home Assistant, go to **Settings → Devices & services → Add integration →
 ESPHome** and enter the Mac's IP address and port `6053`. No key is required.
 Permit incoming connections to the program if macOS asks.
+
+For each additional Mac, choose a unique `esphome.name` and `host.mac_address`.
+The locally administered address identifies the proxy in Home Assistant.
+CoreBluetooth keeps the controller's hardware address private.
 
 The Python executable and helper path are recorded at build time. Build on the
 Mac that will run the proxy, and retain its virtual environment and this
@@ -87,17 +85,17 @@ A second subscriber replaces Home Assistant and releases any active links.
 Use Home Assistant's monitor while the proxy is in service. If a separate test
 client took over, disconnect it and reload the proxy's ESPHome entry.
 
-## Configuration
+## Use in an existing ESPHome host configuration
 
-The example loads this checkout locally. To load the components from a private
-Git repository, use the following configuration.
+The example loads this checkout locally. To fetch the same release from GitHub,
+add the following to a macOS configuration with `esphome`, `host` and `api`
+already configured. Install the same [Python dependencies](requirements.txt)
+in the environment running ESPHome.
 
 ```yaml
 external_components:
-  - source:
-      type: git
-      url: git@github.com:fhedberg/esphome-macos-bluetooth.git
-      ref: main
+  - source: github://fhedberg/esphome-macos-bluetooth@v0.1.0
+    refresh: never
     components: [host_ble, ble_device_base, bluetooth_connection, bluetooth_proxy]
 
 host_ble:
@@ -108,9 +106,9 @@ bluetooth_proxy:
   connection_slots: 3
 ```
 
-The machine building the configuration needs SSH access to this private
-repository. There are no GitHub credentials embedded in the configuration.
-Use a specific repository commit as `ref` when deploying a fixed revision.
+Load all four components together. The three companion overrides register the
+host scanner and GATT backend in ESPHome's existing Bluetooth interfaces.
+Keep the downloaded component directory available while the proxy runs.
 
 `active: false` builds an advertisement-only proxy. Active mode supports one
 to three simultaneous connections. Both modes use active scanning. CoreBluetooth
@@ -155,37 +153,9 @@ See the [ESPHome host platform](https://esphome.io/components/host/),
 [Bleak macOS limitations](https://bleak.readthedocs.io/en/latest/backends/macos.html), and
 [experimental address lookup](https://bleak.readthedocs.io/en/latest/api/args.html#bleak.args.corebluetooth.CBScannerArgs.use_bdaddr).
 
-## Development and validation
+## Source and license
 
-```bash
-.venv/bin/python -m pip install -r requirements-test.txt
-git init .venv/upstream
-git -C .venv/upstream fetch --depth=1 https://github.com/esphome/esphome.git \
-  "$(.venv/bin/python -c 'import json; print(json.load(open("UPSTREAM.json"))["commit"])')"
-.venv/bin/python tools/test.py .venv/upstream
-```
-
-The runner extracts the pinned, unmodified upstream commit into a temporary
-directory, adds only this repository's tests, and loads the external components
-from this checkout. It never patches the upstream installation. The integration
-tests build the active and advertisement-only configurations, run the production
-helper with a simulated Bleak radio, and use `aioesphomeapi` to verify scanning,
-three concurrent connections, discovery, reads, writes, notifications,
-reconnection, and recovery after a helper crash. `--unit-only` skips both builds.
-
-Use the following command on a Mac with a nearby BLE advertiser to verify live scanning.
-
-```bash
-.venv/bin/python tools/test.py .venv/upstream --live-scan
-```
-
-The live scan runs in a separate host process and waits up to two minutes for
-an advertisement through the native API. It checks the payload structure and
-leaves Home Assistant's subscription to the running proxy intact.
-
-The automated suite always uses simulated peripherals for GATT. Writes,
-descriptor operations, notifications, three simultaneous links and helper
-crash recovery have been tested in simulation. Physical tests of those paths,
-Mac sleep/wake and Bluetooth power cycling remain open.
-
-Vendored ESPHome files retain their upstream licensing. See [LICENSE](LICENSE).
+The companion components are adapted from the ESPHome revision recorded in
+[UPSTREAM.json](UPSTREAM.json). This repository follows ESPHome's
+[license](LICENSE). The C++ runtime uses GPLv3. Python and the remaining
+files use the MIT license.
