@@ -1,0 +1,2 @@
+esphome @ git+https://github.com/esphome/esphome.git@fcea6887b24bfec07a526651f2a2726568cf516e
+bleak==3.1.0
