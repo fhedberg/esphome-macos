@@ -16,7 +16,10 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
+import os
 import re
+import socket
+import stat
 import sys
 from typing import Any
 from uuid import UUID
@@ -24,12 +27,14 @@ from uuid import UUID
 _LOGGER = logging.getLogger("host_ble")
 PROTOCOL_VERSION = 1
 MAX_DEVICES = 256
-MAX_SLOTS = 9
+MAX_SLOTS = 3
 MAX_PENDING_OPERATIONS = 32
 MAX_ADVERTISEMENT_BYTES = 62
 OPERATION_TIMEOUT = 25.0
 CONNECT_TIMEOUT = 40.0
 DISCONNECT_TIMEOUT = 5.0
+SCANNER_START_TIMEOUT = 110.0
+SCANNER_CHECK_INTERVAL = 5.0
 ERROR_UNSUPPORTED = 0x06
 ERROR_GENERAL = 0x0E
 ERROR_DISCONNECTED = -1
@@ -98,15 +103,17 @@ def advertisement_bytes(
     for service, data in advertisement.service_data.items():
         identifier = _uuid_bytes(service)
         append({2: 0x16, 4: 0x20, 16: 0x21}[len(identifier)], identifier + bytes(data))
+    identifiers = [_uuid_bytes(service) for service in advertisement.service_uuids]
     for width, ad_type in ((2, 0x03), (4, 0x05), (16, 0x07)):
-        values = [
-            value
-            for service in advertisement.service_uuids
-            if len(value := _uuid_bytes(service)) == width
-        ]
-        chunk_size = 254 // width
-        for offset in range(0, len(values), chunk_size):
-            append(ad_type, b"".join(values[offset : offset + chunk_size]))
+        values = [value for value in identifiers if len(value) == width]
+        capacity = max(0, MAX_ADVERTISEMENT_BYTES - len(result) - 2) // width
+        if len(values) > capacity:
+            # The preceding AD type denotes an incomplete list of this width.
+            ad_type -= 1
+            if omitted is not None:
+                omitted()
+        if values and capacity:
+            append(ad_type, b"".join(values[:capacity]))
     if advertisement.tx_power is not None:
         append(0x0A, int(advertisement.tx_power).to_bytes(1, "little", signed=True))
     if advertisement.local_name:
@@ -114,8 +121,10 @@ def advertisement_bytes(
         available = max(0, MAX_ADVERTISEMENT_BYTES - len(result) - 2)
         if available < len(name) and omitted is not None:
             omitted()
-        if available:
-            append(0x09 if len(name) <= available else 0x08, name[:available])
+        if len(name) <= available:
+            append(0x09, name)
+        elif shortened := name[:available].decode("utf-8", "ignore").encode("utf-8"):
+            append(0x08, shortened)
     return bytes(result)
 
 
@@ -124,8 +133,10 @@ def error_code(error: Exception) -> int:
         return ERROR_UNSUPPORTED
     if isinstance(error, ConnectionError):
         return ERROR_DISCONNECTED
-    if isinstance(code := getattr(error, "att_error_code", None), int):
-        return code
+    # BleakGATTProtocolError.code is an IntEnum in Bleak 3.1.
+    code = getattr(error, "code", getattr(error, "att_error_code", None))
+    if isinstance(code, int) and 0 < code <= 0xFF:
+        return int(code)
     return ERROR_GENERAL
 
 
@@ -140,6 +151,20 @@ def check_address_support(scanner: Any) -> None:
         )
 
 
+async def disconnect_client(client: Any) -> None:
+    """Release both established links and pending CoreBluetooth connects."""
+    backend = getattr(client, "_backend", None)
+    if (peripheral := getattr(backend, "_peripheral", None)) is not None:
+        from CoreBluetooth import CBPeripheralStateConnecting
+
+        # Bleak 3.1 disconnect() does nothing for a still-connecting peer.
+        # Cancelling the asyncio task alone leaves the OS request outstanding.
+        if peripheral.state() == CBPeripheralStateConnecting:
+            await backend._central_manager_delegate.disconnect(peripheral)
+            return
+    await client.disconnect()
+
+
 @dataclass
 class Session:
     slot: int
@@ -151,7 +176,7 @@ class Session:
     queue: asyncio.Queue[dict[str, Any]] = field(
         default_factory=lambda: asyncio.Queue(MAX_PENDING_OPERATIONS)
     )
-    notifications: set[int] = field(default_factory=set)
+    notifications: dict[int, Callable[..., None]] = field(default_factory=dict)
     closing: bool = False
 
 
@@ -193,14 +218,36 @@ class BluetoothBridge:
         await self.set_scanning(True)
         self.emit({"event": "ready", "version": PROTOCOL_VERSION})
 
-    async def set_scanning(self, enabled: bool) -> None:
+    async def set_scanning(self, enabled: bool, *, report: bool = True) -> None:
         if enabled != self.scanning:
-            async with asyncio.timeout(self.operation_timeout):
+            # The first start can wait for the macOS permission dialog. Stay
+            # within the host's two-minute startup deadline.
+            timeout = SCANNER_START_TIMEOUT if enabled else self.operation_timeout
+            async with asyncio.timeout(timeout):
                 await (self.scanner.start() if enabled else self.scanner.stop())
             self.scanning = enabled
-        self.emit({"event": "scan", "running": enabled})
+        if report:
+            self.emit({"event": "scan", "running": enabled})
+
+    async def watch_scanner(self) -> None:
+        """Surface adapter loss even when no peripheral is advertising."""
+        backend = getattr(self.scanner, "_backend", None)
+        manager = getattr(backend, "_manager", None)
+        while True:
+            await asyncio.sleep(SCANNER_CHECK_INTERVAL)
+            if self.scanning and manager is not None:
+                # Bleak checks power and authorization on start only. After
+                # a reset the old peripherals and connections are invalid.
+                await manager.wait_until_ready()
+                if not manager.central_manager.isScanning():
+                    raise RuntimeError("CoreBluetooth stopped scanning unexpectedly")
 
     def advertisement_received(self, device: Any, advertisement: Any) -> None:
+        # Bleak also retains every peripheral and its last advertisement.
+        # We connect from the bounded cache below, never Bleak's history.
+        backend = getattr(self.scanner, "_backend", None)
+        if backend is not None and len(backend.seen_devices) >= MAX_DEVICES:
+            backend.seen_devices.clear()
         try:
             address = device_address(device.address, self.use_bdaddr)
             data = advertisement_bytes(advertisement, self.advertisement_omitted)
@@ -342,7 +389,7 @@ class BluetoothBridge:
         if (client := session.client) is not None:
             try:
                 async with asyncio.timeout(DISCONNECT_TIMEOUT):
-                    await client.disconnect()
+                    await disconnect_client(client)
             except Exception as error:
                 _LOGGER.exception("Disconnect failed for slot %s", session.slot)
                 return error_code(error)
@@ -387,7 +434,11 @@ class BluetoothBridge:
                 except Exception as error:
                     _LOGGER.exception("Bluetooth operation %s failed", command["op"])
                     self.failed_operation(session, command, error_code(error))
-                    if isinstance(error, TimeoutError):
+                    if (
+                        isinstance(error, (TimeoutError, ConnectionError))
+                        or session.closing
+                        or not session.client.is_connected
+                    ):
                         session.closing = True
                         await self.release_session(session)
                         self.respond(
@@ -420,21 +471,21 @@ class BluetoothBridge:
                 if (
                     self.sessions.get(session.slot) is session
                     and not session.closing
-                    and handle in session.notifications
+                    and session.notifications.get(handle) is notified
                 ):
                     self.respond(
                         session, "notification", handle=handle, data=bytes(value).hex()
                     )
 
-            session.notifications.add(handle)
+            session.notifications[handle] = notified
             try:
                 await session.client.start_notify(handle, notified)
             except BaseException:
-                session.notifications.discard(handle)
+                session.notifications.pop(handle, None)
                 raise
         else:
             await session.client.stop_notify(handle)
-            session.notifications.discard(handle)
+            session.notifications.pop(handle, None)
 
     async def perform(self, session: Session, command: dict[str, Any]) -> None:
         operation = command["op"]
@@ -484,8 +535,14 @@ class BluetoothBridge:
                     raise
                 finally:
                     if was_notifying and not session.closing and client.is_connected:
-                        async with asyncio.timeout(DISCONNECT_TIMEOUT):
-                            await self.set_notify(session, handle, True)
+                        try:
+                            async with asyncio.timeout(DISCONNECT_TIMEOUT):
+                                await self.set_notify(session, handle, True)
+                        except Exception:
+                            # The subscriber still expects updates. Force a
+                            # reconnect instead of silently losing the stream.
+                            session.closing = True
+                            raise
             else:
                 data = await client.read_gatt_descriptor(handle)
             self.respond(
@@ -523,17 +580,22 @@ class BluetoothBridge:
             self.respond(session, "notify", handle=handle, enabled=enabled, error=0)
 
     async def close(self) -> None:
+        # The host can close its socket immediately after sending shutdown.
+        # Stop collecting events before awaiting disconnects and don't send
+        # scanner state to a peer that is no longer reading.
         for session in self.sessions.values():
             session.closing = True
             if session.task is not None and not session.task.cancelling():
                 session.task.cancel()
-        await asyncio.gather(
-            *(self.release_session(session) for session in self.sessions.values()),
-            *self.cleanup_tasks,
-            return_exceptions=True,
-        )
-        if self.scanning:
-            await self.set_scanning(False)
+        try:
+            if self.scanning:
+                await self.set_scanning(False, report=False)
+        finally:
+            await asyncio.gather(
+                *(self.release_session(session) for session in self.sessions.values()),
+                *self.cleanup_tasks,
+                return_exceptions=True,
+            )
 
 
 class EventOutput:
@@ -575,65 +637,83 @@ class EventOutput:
             self.failed.set()
 
 
-async def run(use_bdaddr: bool) -> int:
+def corebluetooth_bridge(
+    emit: Callable[..., None], *, use_bdaddr: bool
+) -> BluetoothBridge:
+    if sys.platform != "darwin":
+        raise RuntimeError(
+            "The host_ble bridge requires macOS and its native Bluetooth adapter"
+        )
+    try:
+        from bleak import BleakClient, BleakScanner
+    except ImportError as error:
+        raise RuntimeError(
+            "Install the host_ble helper dependency: python -m pip install bleak==3.1.0"
+        ) from error
+    bridge = BluetoothBridge(BleakScanner, BleakClient, emit, use_bdaddr=use_bdaddr)
+    if use_bdaddr:
+        check_address_support(bridge.scanner)
+    return bridge
+
+
+async def read_commands(reader: asyncio.StreamReader, bridge: BluetoothBridge) -> None:
+    while line := await reader.readline():
+        command = json.loads(line)
+        if not isinstance(command, dict):
+            raise TypeError("Bridge commands must be JSON objects")
+        if not await bridge.dispatch(command):
+            return
+
+
+async def run(
+    use_bdaddr: bool,
+    create_bridge: Callable[..., BluetoothBridge] = corebluetooth_bridge,
+) -> int:
     output = EventOutput()
     loop = asyncio.get_running_loop()
-    transport, protocol = await loop.connect_write_pipe(
-        asyncio.streams.FlowControlMixin, sys.stdout.buffer
-    )
-    writer = asyncio.StreamWriter(transport, protocol, None, loop)
-    output_task = asyncio.create_task(output.write(writer))
-    bridge: BluetoothBridge | None = None
     input_transport: asyncio.ReadTransport | None = None
-    input_task: asyncio.Task[None] | None = None
-    failure_task: asyncio.Task[bool] | None = None
-    result = 0
-    try:
-        if sys.platform != "darwin":
-            raise RuntimeError(
-                "The host_ble bridge requires macOS and its native Bluetooth adapter"
-            )
-        try:
-            from bleak import BleakClient, BleakScanner
-        except ImportError as error:
-            raise RuntimeError(
-                "Install the host_ble helper dependency: python -m pip install 'bleak>=3.0,<4'"
-            ) from error
-        bridge = BluetoothBridge(
-            BleakScanner, BleakClient, output.emit, use_bdaddr=use_bdaddr
+    if stat.S_ISSOCK(os.fstat(sys.stdin.fileno()).st_mode):
+        # HostBLE dup2s the same socket onto stdin and stdout. A write-pipe
+        # transport treats *any* readable data on that socket (including the
+        # first GATT request) as a hangup. Use one full-duplex transport.
+        sock = socket.fromfd(sys.stdin.fileno(), socket.AF_UNIX, socket.SOCK_STREAM)
+        reader, writer = await asyncio.open_connection(sock=sock)
+    else:
+        # Standalone use with separate command and event pipes.
+        transport, protocol = await loop.connect_write_pipe(
+            asyncio.streams.FlowControlMixin, sys.stdout.buffer
         )
-        if use_bdaddr:
-            check_address_support(bridge.scanner)
-        await bridge.start()
-        reader = asyncio.StreamReader(limit=65536)
+        writer = asyncio.StreamWriter(transport, protocol, None, loop)
+        reader = asyncio.StreamReader()
         input_transport, _ = await loop.connect_read_pipe(
             lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer
         )
 
-        async def read_commands() -> None:
-            while line := await reader.readline():
-                command = json.loads(line)
-                if not isinstance(command, dict):
-                    raise ValueError("Bridge commands must be JSON objects")
-                if not await bridge.dispatch(command):
-                    return
-
-        input_task = asyncio.create_task(read_commands())
-        failure_task = asyncio.create_task(output.failed.wait())
-        await asyncio.wait(
-            (input_task, failure_task), return_when=asyncio.FIRST_COMPLETED
-        )
+    output_task = asyncio.create_task(output.write(writer))
+    bridge: BluetoothBridge | None = None
+    tasks: list[asyncio.Task[Any]] = []
+    result = 0
+    try:
+        bridge = create_bridge(output.emit, use_bdaddr=use_bdaddr)
+        await bridge.start()
+        tasks = [
+            asyncio.create_task(read_commands(reader, bridge)),
+            asyncio.create_task(output.failed.wait()),
+            asyncio.create_task(bridge.watch_scanner()),
+        ]
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
         if output.failed.is_set():
             raise RuntimeError(output.failure)
-        await input_task
     except Exception as error:
         _LOGGER.exception("Bluetooth bridge failed")
         output.emit({"event": "error", "message": str(error)})
         result = 1
     finally:
-        for task in (input_task, failure_task):
-            if task is not None:
-                task.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if input_transport is not None:
             input_transport.close()
         if bridge is not None:
@@ -644,15 +724,15 @@ async def run(use_bdaddr: bool) -> int:
                 result = 1
         try:
             async with asyncio.timeout(10):
-                await output.queue.join()
+                # If the writer has already failed, no task can drain the queue.
+                if not output_task.done():
+                    await output.queue.join()
                 if output.failure is not None:
-                    writer.write(
-                        (
-                            json.dumps({"event": "error", "message": output.failure})
-                            + "\n"
-                        ).encode()
-                    )
-                    await writer.drain()
+                    result = 1
+                    if not output_task.done():
+                        message = {"event": "error", "message": output.failure}
+                        writer.write((json.dumps(message) + "\n").encode())
+                        await writer.drain()
         except (OSError, TimeoutError):
             _LOGGER.exception("Could not finish Bluetooth bridge output")
             result = 1

@@ -13,9 +13,8 @@ host:
 
 logger:
 
+# This example exposes an unencrypted API. Use it only on a trusted network.
 api:
-  encryption:
-    key: !secret api_encryption_key
   reboot_timeout: 0s
 
 host_ble:

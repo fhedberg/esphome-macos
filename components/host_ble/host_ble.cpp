@@ -195,8 +195,10 @@ void HostBLE::handle_event_(JsonObject event) {
     this->ready_ = true;
     this->cancel_timeout(STARTUP_TIMEOUT_ID);
     this->status_clear_warning();
+    ESP_LOGI(TAG, "Bluetooth helper ready");
   } else if (std::strcmp(kind, "scan") == 0) {
     this->scan_running_ = event["running"] | false;
+    ESP_LOGI(TAG, "Bluetooth scanner %s", this->scan_running_ ? "running" : "stopped");
   } else if (std::strcmp(kind, "advertisement") == 0) {
     if (this->ready_)
       this->handle_advertisement_(event);
@@ -348,10 +350,9 @@ void HostBLE::on_powerdown() {
 }
 
 void HostBLE::dump_config() {
-  ESP_LOGCONFIG(TAG, "macOS Bluetooth:\n  Python: %s\n  Helper: %s\n  Address mode: %s\n  Scanner: %s",
+  ESP_LOGCONFIG(TAG, "macOS Bluetooth:\n  Python: %s\n  Helper: %s\n  Address mode: %s",
                 this->python_executable_.c_str(), this->helper_path_.c_str(),
-                this->use_bdaddr_ ? LOG_STR_LITERAL("MAC (undocumented API)") : LOG_STR_LITERAL("synthetic UUID"),
-                this->scan_running_ ? LOG_STR_LITERAL("running") : LOG_STR_LITERAL("stopped"));
+                this->use_bdaddr_ ? LOG_STR_LITERAL("MAC (undocumented API)") : LOG_STR_LITERAL("synthetic UUID"));
 }
 
 }  // namespace esphome::host_ble

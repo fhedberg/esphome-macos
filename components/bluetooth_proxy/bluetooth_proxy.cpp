@@ -358,15 +358,24 @@ void BluetoothProxy::bluetooth_device_request(const api::BluetoothDeviceRequest 
   switch (msg.request_type) {
     case api::enums::BLUETOOTH_DEVICE_REQUEST_TYPE_CONNECT_V3_WITH_CACHE:
     case api::enums::BLUETOOTH_DEVICE_REQUEST_TYPE_CONNECT_V3_WITHOUT_CACHE: {
-      auto *connection = this->get_connection_(msg.address, true);
-      if (connection == nullptr) {
-        ESP_LOGW(TAG, "No free connections available");
+      // Zero is the free-slot sentinel. Reject bad requests before reserving
+      // a slot, since no backend completion will release it.
+      if (msg.address == 0 || msg.address > 0xFFFFFFFFFFFFULL) {
         this->answer_device_disconnected_(msg.address);
         return;
       }
+#ifndef USE_HOST_BLE
+      // CoreBluetooth connects using the discovered peripheral object and
+      // neither provides nor requires a public/random address type.
       if (!msg.has_address_type) {
-        ESP_LOGE(TAG, "[%d] [%s] Missing address type in connect request", connection->get_connection_index(),
-                 connection->address_str());
+        ESP_LOGE(TAG, "Missing address type in connect request");
+        this->answer_device_disconnected_(msg.address);
+        return;
+      }
+#endif
+      auto *connection = this->get_connection_(msg.address, true);
+      if (connection == nullptr) {
+        ESP_LOGW(TAG, "No free connections available");
         this->answer_device_disconnected_(msg.address);
         return;
       }

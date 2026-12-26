@@ -3,7 +3,9 @@
 import asyncio
 from collections.abc import AsyncGenerator, Callable
 import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -245,6 +247,46 @@ def test_advertisement_capacity_keeps_whole_fields_and_shortens_name() -> None:
     assert omitted.call_count == 2
 
 
+def test_shortened_name_stops_at_utf8_boundary() -> None:
+    payload = bridge.advertisement_bytes(advertisement(local_name="x" * 59 + "é"))
+    assert ad_fields(payload) == [(0x08, b"x" * 59)]
+
+
+@pytest.mark.parametrize(
+    ("uuid", "width", "ad_type"),
+    [
+        (SERVICE_UUID, 2, 0x02),
+        ("12345678" + SERVICE_UUID[8:], 4, 0x04),
+        (DEVICE_UUID, 16, 0x06),
+    ],
+)
+def test_partial_service_lists_keep_whole_uuids(
+    uuid: str, width: int, ad_type: int
+) -> None:
+    omitted = Mock()
+    payload = bridge.advertisement_bytes(
+        advertisement(service_uuids=[uuid] * 40), omitted
+    )
+    assert ad_fields(payload) == [(ad_type, bridge._uuid_bytes(uuid) * (60 // width))]
+    omitted.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_scanner_detects_adapter_loss_without_advertisements(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bridge, "SCANNER_CHECK_INTERVAL", 0)
+    manager = SimpleNamespace(
+        wait_until_ready=AsyncMock(),
+        central_manager=SimpleNamespace(isScanning=Mock(return_value=False)),
+    )
+    harness.scanner._backend = SimpleNamespace(_manager=manager, seen_devices={})
+    await harness.bridge.start()
+    with pytest.raises(RuntimeError, match="stopped scanning"):
+        await asyncio.wait_for(harness.bridge.watch_scanner(), 1)
+    manager.wait_until_ready.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_scanner_start_stop_and_bounded_cache(harness: Harness) -> None:
     await harness.bridge.start()
@@ -254,7 +296,10 @@ async def test_scanner_start_stop_and_bounded_cache(harness: Harness) -> None:
         scanning_mode="active",
         cb={"use_bdaddr": True},
     )
+    seen = {}
+    harness.scanner._backend = SimpleNamespace(seen_devices=seen)
     for identifier in range(bridge.MAX_DEVICES + 1):
+        seen[identifier] = object()
         harness.bridge.advertisement_received(
             SimpleNamespace(
                 address=f"00:00:00:00:{identifier // 256:02X}:{identifier % 256:02X}"
@@ -262,6 +307,7 @@ async def test_scanner_start_stop_and_bounded_cache(harness: Harness) -> None:
             advertisement(),
         )
     assert len(harness.bridge.devices) == bridge.MAX_DEVICES
+    assert len(seen) <= bridge.MAX_DEVICES
     assert "000000000000" not in harness.bridge.devices
     await harness.bridge.dispatch({"op": "stop_scan"})
     harness.scanner.stop.assert_awaited_once()
@@ -328,6 +374,7 @@ async def test_read_temporarily_pauses_notifications(harness: Harness) -> None:
     client = await harness.connect()
     await harness.command("notify", handle=3, enable=True)
     await harness.event("notify")
+    previous_callback = client.callbacks[3]
 
     async def read(handle: int) -> bytes:
         assert handle not in client.callbacks
@@ -338,7 +385,24 @@ async def test_read_temporarily_pauses_notifications(harness: Harness) -> None:
     assert (await harness.event("read"))["data"] == b"read response".hex()
     assert 3 in client.callbacks
     assert client.start_notify.await_count == 2
+    previous_callback(None, b"stale")
     assert not any(event["event"] == "notification" for event in harness.events)
+    client.callbacks[3](None, b"current")
+    assert (await harness.event("notification"))["data"] == b"current".hex()
+
+
+@pytest.mark.asyncio
+async def test_failed_notification_restore_reports_lost_subscription(
+    harness: Harness,
+) -> None:
+    client = await harness.connect()
+    await harness.command("notify", handle=3, enable=True)
+    await harness.event("notify")
+    client.start_notify.side_effect = RuntimeError("Cannot restore subscription")
+    await harness.command("read_characteristic", handle=3)
+    assert (await harness.event("read"))["error"] == bridge.ERROR_GENERAL
+    assert not (await harness.event("connection"))["connected"]
+    client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -401,6 +465,39 @@ async def test_disconnect_cancels_pending_connection(harness: Harness) -> None:
     assert not (await harness.event("connection"))["connected"]
     assert cancelled.is_set()
     harness.clients[0].disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_pending_corebluetooth_connection_is_cancelled_at_the_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "CoreBluetooth", SimpleNamespace(CBPeripheralStateConnecting=1)
+    )
+    peripheral = SimpleNamespace(state=Mock(return_value=1))
+    manager = SimpleNamespace(disconnect=AsyncMock())
+    client = SimpleNamespace(
+        _backend=SimpleNamespace(
+            _peripheral=peripheral, _central_manager_delegate=manager
+        ),
+        disconnect=AsyncMock(),
+    )
+    await bridge.disconnect_client(client)
+    manager.disconnect.assert_awaited_once_with(peripheral)
+    client.disconnect.assert_not_awaited()
+    peripheral.state.return_value = 2
+    await bridge.disconnect_client(client)
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_link_loss_before_callback_releases_the_slot(harness: Harness) -> None:
+    client = await harness.connect()
+    client.is_connected = False
+    await harness.command("read_characteristic", handle=3)
+    assert (await harness.event("read"))["error"] == bridge.ERROR_DISCONNECTED
+    assert not (await harness.event("connection"))["connected"]
+    assert (await harness.connect(2)).is_connected
 
 
 @pytest.mark.asyncio
@@ -532,6 +629,51 @@ async def test_lossy_scans_reserve_space_for_connection_events() -> None:
         output.emit({"event": "notification"})
     assert output.failed.is_set()
     assert "overflow" in output.failure
+
+
+@pytest.mark.parametrize("shutdown", [b"", b'{"op":"shutdown"}\n'])
+def test_duplex_socket_commands_and_host_exit(shutdown: bytes) -> None:
+    """Match the host's stdin/stdout descriptors and immediate exit on SIGTERM."""
+    helper = (
+        Path(__file__).resolve().parents[3] / "integration/fixtures/host_ble_helper.py"
+    )
+    components = Path(bridge.__file__).resolve().parents[1]
+    parent, child = socket.socketpair()
+    with (
+        parent,
+        child,
+        subprocess.Popen(
+            [sys.executable, "-u", str(helper), "--use-bdaddr"],
+            env={**os.environ, "ESPHOME_MACOS_COMPONENTS": str(components)},
+            stdin=child,
+            stdout=child,
+            stderr=subprocess.PIPE,
+        ) as process,
+    ):
+        child.close()
+        parent.settimeout(5)
+        try:
+            with parent.makefile("rb") as events:
+
+                def receive(kind: str) -> dict:
+                    while line := events.readline():
+                        event = json.loads(line)
+                        if event["event"] == kind:
+                            return event
+                    pytest.fail(f"Socket closed while waiting for {kind}")
+
+                receive("ready")
+                parent.sendall(b'{"op":"stop_scan"}\n{"op":"start_scan"}\n')
+                assert receive("scan")["running"] is False
+                assert receive("scan")["running"] is True
+                receive("advertisement")
+            parent.sendall(shutdown)
+            parent.close()
+            _, stderr = process.communicate(timeout=5)
+            assert process.returncode == 0, stderr.decode()
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="Exercises unsupported runtime")

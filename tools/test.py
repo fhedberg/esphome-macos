@@ -16,11 +16,28 @@ import tempfile
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
-    parser.add_argument("--unit-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--unit-only", action="store_true")
+    mode.add_argument(
+        "--live-scan",
+        action="store_true",
+        help="Use the Mac's radio for the advertisement-only test. GATT stays simulated.",
+    )
     args = parser.parse_args()
+    if args.live_scan and sys.platform != "darwin":
+        parser.error("--live-scan requires macOS")
     root = Path(__file__).resolve().parents[1]
     revision = json.loads((root / "UPSTREAM.json").read_text())["commit"]
     upstream = args.upstream.resolve()
+    if subprocess.run(
+        ["git", "-C", str(upstream), "cat-file", "-e", f"{revision}^{{commit}}"],
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode:
+        parser.error(
+            f"{upstream} does not contain ESPHome commit {revision}. "
+            "Fetch the pinned revision as described in README.md."
+        )
     with tempfile.TemporaryDirectory(prefix="esphome-macos-test-") as temporary:
         scratch = Path(temporary)
         with subprocess.Popen(
@@ -35,6 +52,7 @@ def main() -> int:
         environment = os.environ.copy()
         environment["PYTHONPATH"] = str(scratch)
         environment["ESPHOME_MACOS_COMPONENTS"] = str(root / "components")
+        environment["ESPHOME_MACOS_LIVE_SCAN"] = "1" if args.live_scan else "0"
         environment.setdefault("ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT", "4")
         targets = ["tests/unit_tests/components/host_ble"]
         if not args.unit_only:

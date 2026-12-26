@@ -14,7 +14,12 @@ from aioesphomeapi.api_pb2 import (
     BluetoothLERawAdvertisementsResponse,
 )
 from aioesphomeapi.core import BluetoothConnectionDroppedError, BluetoothGATTAPIError
-from aioesphomeapi.model import BluetoothDeviceRequestType
+from aioesphomeapi.model import (
+    BluetoothDeviceRequestType,
+    BluetoothScannerMode,
+    BluetoothScannerState,
+    BluetoothScannerStateResponse,
+)
 import pytest
 
 from .types import APIClientConnectedFactory, RunCompiledFunction
@@ -22,7 +27,57 @@ from .wait_utils import wait_or_fail
 
 ADDRESS = 0xAABBCCDDEEFF
 SECOND_ADDRESS = 0xAABBCCDDEE00
+THIRD_ADDRESS = 0xAABBCCDDEE01
 PENDING_ADDRESS = 0xAABBCCDD1122
+FIXTURES = Path(__file__).with_name("fixtures")
+
+
+@pytest.mark.asyncio
+async def test_host_ble_scan(
+    yaml_config: str,
+    run_compiled: RunCompiledFunction,
+    api_client_connected: APIClientConnectedFactory,
+) -> None:
+    """Verify the scan-only binary, optionally using the real Mac radio."""
+    live = os.environ.get("ESPHOME_MACOS_LIVE_SCAN") == "1"
+    if not live:
+        yaml_config = yaml_config.replace(
+            "host_ble:", f"host_ble:\n  helper_path: {FIXTURES / 'host_ble_helper.py'}"
+        )
+    advertisements: asyncio.Queue[BluetoothLERawAdvertisementsResponse] = (
+        asyncio.Queue()
+    )
+    async with run_compiled(yaml_config), api_client_connected() as client:
+        flags = BluetoothProxyFeature(
+            (await client.device_info()).bluetooth_proxy_feature_flags
+        )
+        assert flags & BluetoothProxyFeature.RAW_ADVERTISEMENTS
+        assert not flags & (
+            BluetoothProxyFeature.ACTIVE_CONNECTIONS
+            | BluetoothProxyFeature.REMOTE_CACHING
+        )
+        remove = client.subscribe_bluetooth_le_raw_advertisements(
+            advertisements.put_nowait
+        )
+        try:
+            batch = await wait_or_fail(
+                advertisements.get(),
+                timeout=120 if live else 5,
+                msg="No BLE advertisements received",
+            )
+            assert batch.advertisements
+            for adv in batch.advertisements:
+                assert 0 < adv.address < 1 << 48
+                assert -127 <= adv.rssi <= 127
+                assert len(adv.data) <= 62
+                offset = 0
+                while offset < len(adv.data):
+                    size = adv.data[offset]
+                    assert size > 0
+                    offset += size + 1
+                assert offset == len(adv.data)
+        finally:
+            remove()
 
 
 @pytest.mark.asyncio
@@ -38,7 +93,7 @@ async def test_host_ble_proxy(
         "ESPHOME_MACOS_COMPONENTS",
         os.environ.get("ESPHOME_MACOS_COMPONENTS", str(components)),
     )
-    helper = Path(__file__).with_name("fixtures") / "host_ble_helper.py"
+    helper = FIXTURES / "host_ble_helper.py"
     yaml_config = yaml_config.replace("HOST_BLE_HELPER_PATH", str(helper.resolve()))
     advertisements: asyncio.Queue[BluetoothLERawAdvertisementsResponse] = (
         asyncio.Queue()
@@ -46,6 +101,15 @@ async def test_host_ble_proxy(
     free_slots: asyncio.Queue[tuple[int, int, list[int]]] = asyncio.Queue()
     connection_states: asyncio.Queue[tuple[bool, int, int]] = asyncio.Queue()
     notifications: asyncio.Queue[tuple[int, bytearray]] = asyncio.Queue()
+    scanner: asyncio.Queue[BluetoothScannerStateResponse] = asyncio.Queue()
+
+    async def expect_scanner(state: BluetoothScannerState, timeout: int = 5) -> None:
+        async with asyncio.timeout(timeout):
+            while True:
+                update = await scanner.get()
+                assert update.mode == BluetoothScannerMode.ACTIVE
+                if update.state == state:
+                    return
 
     def on_free_slots(free: int, limit: int, allocated: list[int]) -> None:
         free_slots.put_nowait((free, limit, allocated))
@@ -73,16 +137,20 @@ async def test_host_ble_proxy(
             | BluetoothProxyFeature.CONNECTION_PARAMS_SETTING
             | BluetoothProxyFeature.FEATURE_STATE_AND_MODE
         )
+        remove_scanner = client.subscribe_bluetooth_scanner_state(scanner.put_nowait)
         remove_advertisements = client.subscribe_bluetooth_le_raw_advertisements(
             advertisements.put_nowait
         )
         remove_slots = client.subscribe_bluetooth_connections_free(on_free_slots)
+        await expect_scanner(BluetoothScannerState.RUNNING)
         await expect_free(3)
         batch = await wait_or_fail(advertisements.get(), msg="No proxy advertisements")
         advertisement = batch.advertisements[0]
         assert advertisement.address == ADDRESS
         assert advertisement.rssi == -42
-        assert advertisement.data == bytes.fromhex("0201060a094d6163427269646765")
+        assert advertisement.data == bytes.fromhex(
+            "05ff4c000102 04160f182a 03030f18 020af8 0a094d6163427269646765"
+        )
 
         remove_connection = await client.bluetooth_device_connect(
             ADDRESS, on_connection, feature_flags=flags, address_type=0
@@ -113,7 +181,20 @@ async def test_host_ble_proxy(
             (3, "00002902-0000-1000-8000-00805f9b34fb"),
             (4, "00002901-0000-1000-8000-00805f9b34fb"),
         ]
-        assert await client.bluetooth_gatt_read(ADDRESS, 2) == b"\x2a"
+        # Match Home Assistant's short polls. Discover once, release the
+        # connection, then reuse the saved handle without another services call.
+        battery_handle = characteristic.handle
+        assert await client.bluetooth_gatt_read(ADDRESS, battery_handle) == b"\x2a"
+        await client.bluetooth_device_disconnect(ADDRESS)
+        assert await wait_or_fail(connection_states.get()) == (False, 0, 0)
+        remove_connection()
+        await expect_free(3)
+        remove_connection = await client.bluetooth_device_connect(
+            ADDRESS, on_connection, feature_flags=flags, has_cache=True, address_type=0
+        )
+        assert await wait_or_fail(connection_states.get()) == (True, 185, 0)
+        await expect_free(2)
+        assert await client.bluetooth_gatt_read(ADDRESS, battery_handle) == b"\x2a"
         await client.bluetooth_gatt_write(ADDRESS, 2, b"\x36", response=True)
         assert await client.bluetooth_gatt_read(ADDRESS, 2) == b"\x36"
         await client._send_bluetooth_message_await_response(
@@ -138,6 +219,9 @@ async def test_host_ble_proxy(
         assert await wait_or_fail(notifications.get()) == (2, b"\x12\x34")
         await client.bluetooth_gatt_write_descriptor(ADDRESS, 3, b"\x01\x00")
         assert await client.bluetooth_gatt_read_descriptor(ADDRESS, 3) == b"\x01\x00"
+        # A read must restore the subscription, including its initial value.
+        assert await client.bluetooth_gatt_read(ADDRESS, 2) == b"\x37"
+        assert await wait_or_fail(notifications.get()) == (2, b"\x12\x34")
 
         for handle, expected_error in [(65535, 10), (65533, 14)]:
             with pytest.raises(BluetoothGATTAPIError) as failure:
@@ -152,8 +236,21 @@ async def test_host_ble_proxy(
             address_type=0,
         )
         await expect_free(1)
+        remove_third = await client.bluetooth_device_connect(
+            THIRD_ADDRESS,
+            lambda connected, mtu, error: None,
+            feature_flags=flags,
+            has_cache=True,
+            address_type=0,
+        )
+        await expect_free(0)
+        await client.bluetooth_gatt_write(THIRD_ADDRESS, 2, b"\x10", response=True)
+        assert await client.bluetooth_gatt_read(THIRD_ADDRESS, 2) == b"\x10"
         assert await client.bluetooth_gatt_read(SECOND_ADDRESS, 2) == b"\x2a"
         assert await client.bluetooth_gatt_read(ADDRESS, 2) == b"\x37"
+        await client.bluetooth_device_disconnect(THIRD_ADDRESS)
+        remove_third()
+        await expect_free(1)
         await client.bluetooth_device_disconnect(SECOND_ADDRESS)
         remove_second()
         await expect_free(2)
@@ -171,12 +268,12 @@ async def test_host_ble_proxy(
         remove_notify()
         remove_connection()
         await expect_free(3)
+        # CoreBluetooth can look up a peripheral even when the API request
+        # omits the public/random address type.
         client._get_connection().send_message(
             BluetoothDeviceRequest(
                 address=PENDING_ADDRESS,
                 request_type=BluetoothDeviceRequestType.CONNECT_V3_WITH_CACHE,
-                has_address_type=True,
-                address_type=0,
             )
         )
         await expect_free(2)
@@ -194,5 +291,17 @@ async def test_host_ble_proxy(
         await expect_free(3)
         assert (await client.device_info()).name == "host-ble-proxy"
         remove_connection()
+        await expect_scanner(BluetoothScannerState.IDLE)
+        # The host periodically respawns the helper. The API subscription
+        # must survive and the new radio must accept a fresh connection.
+        await expect_scanner(BluetoothScannerState.RUNNING, timeout=40)
+        remove_connection = await client.bluetooth_device_connect(
+            ADDRESS, on_connection, feature_flags=flags, address_type=0
+        )
+        assert await wait_or_fail(connection_states.get()) == (True, 185, 0)
+        assert await client.bluetooth_gatt_read(ADDRESS, 2) == b"\x2a"
+        await client.bluetooth_device_disconnect(ADDRESS)
+        remove_connection()
         remove_slots()
         remove_advertisements()
+        remove_scanner()
