@@ -1,0 +1,39 @@
+name: Test external components
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          repository: esphome/esphome
+          ref: fcea6887b24bfec07a526651f2a2726568cf516e
+          path: upstream
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          cache: pip
+      - run: python -m pip install -r requirements-test.txt
+      - run: python -m pip check
+      - run: python -m pytest -q tests/test_tools.py
+      - run: esphome config examples/macbook-air.yaml
+      - run: python tools/initialize.py
+      - run: esphome config examples/agent.yaml
+      - run: esphome config examples/managed.yaml
+      - run: python tools/test.py upstream

@@ -1,0 +1,39 @@
+esphome:
+  name: mac-agent-live
+host:
+logger:
+api:
+  encryption:
+    key: TEST_KEY
+external_components:
+  - source:
+      type: local
+      path: !env_var ESPHOME_MACOS_COMPONENTS
+    components: [macos_agent]
+macos_agent:
+  audit: false
+  live:
+    charging: {name: Charging}
+    external_power: {name: Plugged In}
+    battery_level: {name: Battery}
+    screen_locked: {name: Locked}
+    volume_level: {name: Volume}
+    muted: {name: Muted}
+    network_interface: {name: Interface}
+    microphone_active: {name: Microphone}
+    camera_active: {name: Camera}
+    cpu_usage: {name: CPU}
+    memory_usage: {name: Memory}
+    disk_free: {name: Disk}
+    uptime: {name: Uptime}
+  inventory:
+    os_version: {name: Version}
+    model: {name: Model}
+    compliant: {name: Compliant}
+  status:
+    agent_healthy: {name: Healthy}
+    action_success: {name: Refreshed}
+  policy:
+    minimum_free_gib: 0
+  controls:
+    refresh: {name: Refresh}

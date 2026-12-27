@@ -1,0 +1,49 @@
+esphome:
+  name: mac-agent-test
+host:
+logger:
+api:
+  encryption:
+    key: TEST_KEY
+external_components:
+  - source:
+      type: local
+      path: !env_var ESPHOME_MACOS_COMPONENTS
+    components: [macos_agent, host_ble, ble_device_base, bluetooth_connection, bluetooth_proxy]
+host_ble:
+  helper_path: FAKE_RADIO
+bluetooth_proxy:
+  active: true
+  connection_slots: 3
+macos_agent:
+  helper_path: HELPER_PATH
+  update_interval: 1h
+  live:
+    charging: {name: Charging}
+    external_power: {name: Plugged In}
+    cpu_usage: {name: CPU}
+    battery_level: {name: Battery}
+    screen_locked: {name: Locked}
+  inventory:
+    compliant: {name: Compliant}
+    model: {name: Mac Model}
+  status:
+    agent_healthy: {name: Healthy}
+    last_action: {name: Result}
+    action_success: {name: Success}
+  policy:
+    require_filevault: true
+    minimum_os: "15.0"
+  controls:
+    refresh: {name: Check In}
+    volume: {name: Volume}
+    mute: {name: Mute}
+  shortcuts:
+    - shortcut: 'Focus & lights'
+      button: {name: Focus}
+  applications:
+    - path: /Applications/Example.app
+      minimum_version: "2.0"
+      version: {name: Version}
+      installed: {name: Installed}
+      compliant: {name: App OK}

@@ -1,0 +1,83 @@
+esphome:
+  name: !secret mac_node
+  friendly_name: Mac
+host:
+  mac_address: !secret mac_identity
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [macos_agent]
+
+logger:
+  level: INFO
+api:
+  port: 6053
+  encryption:
+    key: !secret mac_api_key
+  reboot_timeout: 0s
+
+macos_agent:
+  # Resource usage, uptime, idle time and fallback for unsupported notifications.
+  # Power, network, session and media changes arrive via macOS notifications.
+  update_interval: 30s
+  inventory_interval: 1h
+  status:
+    agent_healthy: {name: Agent Healthy}
+    last_action: {name: Last Action}
+    action_success: {name: Action Succeeded}
+  live:
+    cpu_usage: {name: CPU Usage}
+    load_average: {name: One Minute Load}
+    memory_usage: {name: Memory Usage}
+    disk_free: {name: Free Space}
+    disk_usage: {name: Disk Usage}
+    uptime: {name: System Uptime}
+    idle_time: {name: Idle Time}
+    screen_locked: {name: Screen Locked}
+    battery_level: {name: Battery, device_class: battery}
+    external_power: {name: External Power, device_class: plug}
+    charging: {name: Charging, device_class: battery_charging}
+    network_interface: {name: Network Interface}
+    muted: {name: Muted}
+    volume_level: {name: Output Volume}
+  inventory:
+    last_check_in: {name: Last Inventory}
+    os_version: {name: macOS Version}
+    os_build: {name: macOS Build}
+    model: {name: Hardware Model}
+    processor: {name: Processor}
+    architecture: {name: Architecture}
+    memory_total: {name: Installed RAM}
+    cpu_cores: {name: Physical Cores}
+    disk_total: {name: Disk Capacity}
+    battery_cycles: {name: Battery Cycles}
+    battery_health: {name: Battery Health}
+    battery_condition: {name: Battery Condition}
+    apps_installed: {name: Installed Apps}
+    profiles_installed: {name: Visible Profiles}
+    pending_updates: {name: Cached Updates}
+    last_update_scan: {name: Last Update Scan}
+    automatic_checks: {name: Checks for Updates}
+    filevault: {name: FileVault}
+    firewall: {name: Firewall}
+    gatekeeper: {name: Gatekeeper}
+    sip: {name: System Integrity Protection}
+    mdm_enrolled: {name: MDM Enrolled}
+    automatic_enrollment: {name: Automated Device Enrollment}
+    compliant: {name: Compliant}
+    policy_status: {name: Policy Status}
+  policy:
+    require_filevault: true
+    require_gatekeeper: true
+    require_sip: true
+    require_firewall: true
+    minimum_free_gib: 10
+  applications:
+    - path: /Applications/Safari.app
+      version: {name: Safari Version}
+      installed: {name: Safari Installed}
+      requirement: optional
+  controls:
+    refresh: {name: Refresh Inventory}

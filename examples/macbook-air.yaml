@@ -1,0 +1,25 @@
+esphome:
+  name: macbook-air-proxy
+  friendly_name: MacBook Air Bluetooth Proxy
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [host_ble, ble_device_base, bluetooth_connection, bluetooth_proxy]
+
+host:
+  mac_address: "02:65:73:70:00:01"
+
+logger:
+
+# This example exposes an unencrypted API. Use it only on a trusted network.
+api:
+  reboot_timeout: 0s
+
+host_ble:
+  use_bdaddr: true
+
+bluetooth_proxy:
+  active: true
+  connection_slots: 3

@@ -1,0 +1,15 @@
+esphome:
+  name: host-ble-proxy
+host:
+logger:
+api:
+external_components:
+  - source:
+      type: local
+      path: !env_var ESPHOME_MACOS_COMPONENTS
+    components: [host_ble, ble_device_base, bluetooth_proxy, bluetooth_connection]
+host_ble:
+  helper_path: HOST_BLE_HELPER_PATH
+bluetooth_proxy:
+  active: true
+  connection_slots: 9

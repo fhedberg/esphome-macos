@@ -1,0 +1,26 @@
+# Opt in to user-session controls, local software inventory and Bluetooth.
+packages:
+  base: !include agent.yaml
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [host_ble, ble_device_base, bluetooth_connection, bluetooth_proxy]
+host_ble:
+  use_bdaddr: true
+bluetooth_proxy:
+  active: true
+  connection_slots: 3
+macos_agent:
+  save_inventory: true
+  live:
+    microphone_active: {name: Default Microphone Active}
+    camera_active: {name: Camera Active}
+  controls:
+    volume: {name: System Volume}
+    mute: {name: Mute}
+    unmute: {name: Unmute}
+    lock_screen: {name: Lock Screen}
+    sleep_display: {name: Turn Off Display}
+    open_updates: {name: Open Software Update}
+    start_backup: {name: Start Time Machine}

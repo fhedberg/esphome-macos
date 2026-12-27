@@ -1,0 +1,12 @@
+.venv/
+.env
+.env.*
+.esphome/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.coverage
+secrets.yaml
+*.log
+.DS_Store
+*.egg-info/

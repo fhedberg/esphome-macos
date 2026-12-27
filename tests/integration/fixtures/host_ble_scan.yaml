@@ -1,0 +1,14 @@
+esphome:
+  name: host-ble-scan
+host:
+logger:
+api:
+external_components:
+  - source:
+      type: local
+      path: !env_var ESPHOME_MACOS_COMPONENTS
+    components: [host_ble, ble_device_base, bluetooth_proxy, bluetooth_connection]
+host_ble:
+  use_bdaddr: true
+bluetooth_proxy:
+  active: false

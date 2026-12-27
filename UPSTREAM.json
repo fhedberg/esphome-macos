@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/esphome/esphome",
+  "commit": "fcea6887b24bfec07a526651f2a2726568cf516e",
+  "version": "2027.1.0-dev",
+  "vendored_components": [
+    "ble_device_base",
+    "bluetooth_connection",
+    "bluetooth_proxy"
+  ],
+  "new_components": ["host_ble", "macos_agent"]
+}

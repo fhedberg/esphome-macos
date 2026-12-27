@@ -1,0 +1,6 @@
+esphome @ git+https://github.com/esphome/esphome.git@fcea6887b24bfec07a526651f2a2726568cf516e
+bleak==3.1.0
+psutil==7.2.2
+packaging>=24.0
+pyobjc-framework-Quartz==13.1; sys_platform == "darwin"
+pyobjc-framework-SystemConfiguration==13.1; sys_platform == "darwin"
