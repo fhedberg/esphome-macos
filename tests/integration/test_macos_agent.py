@@ -3,16 +3,24 @@
 import asyncio
 import base64
 import secrets
+import shutil
 from pathlib import Path
 
 import pytest
 
 
 @pytest.mark.asyncio
-async def test_macos_agent(yaml_config, run_compiled, api_client_connected):
-    helper = Path(__file__).parent / "fixtures" / "macos_agent_helper.py"
+async def test_macos_agent(yaml_config, run_compiled, api_client_connected, tmp_path):
+    fixtures = Path(__file__).parent / "fixtures"
+    # Keep the helper's synchronization files private to this test run.
+    helper = tmp_path / "macos_agent_helper.py"
+    await asyncio.to_thread(shutil.copyfile, fixtures / helper.name, helper)
+
+    async def signal(suffix):
+        await asyncio.to_thread(helper.with_suffix(suffix).touch)
+
     yaml_config = yaml_config.replace(
-        "FAKE_RADIO", str(helper.with_name("host_ble_helper.py"))
+        "FAKE_RADIO", str(fixtures / "host_ble_helper.py")
     )
     psk = base64.b64encode(secrets.token_bytes(32)).decode()
     yaml_config = yaml_config.replace("HELPER_PATH", str(helper)).replace(
@@ -68,9 +76,12 @@ async def test_macos_agent(yaml_config, run_compiled, api_client_connected):
         # Signals during a blocking refresh must reach clients independently.
         await expect("Plugged In", True)
         assert not states[keys["Charging"]].state
+        await signal(".charge")
         await expect("Charging", True)
+        await signal(".unavailable")
         await expect("Charging", None)
         assert states[keys["Mac Model"]].state == "Test Mac"
+        await signal(".finish")
         await expect("Mac Model", "Refreshed Mac")
         await expect("Plugged In", True)
         await expect("Battery", 83)
@@ -78,7 +89,7 @@ async def test_macos_agent(yaml_config, run_compiled, api_client_connected):
         await expect("Compliant", None)
         # A dead listener invalidates only its own entities, then restarts
         # with a fresh snapshot, even with a one-hour sampling interval.
-        await asyncio.to_thread(helper.with_suffix(".stop").touch)
+        await signal(".stop")
         await expect("Healthy", False)
         await expect("Plugged In", None)
         await expect("CPU", 23)
@@ -86,6 +97,11 @@ async def test_macos_agent(yaml_config, run_compiled, api_client_connected):
         await expect("Healthy", True)
         await expect("Plugged In", False)
         await expect("Battery", 84)
+        # A second scheduled inventory in the first few seconds used to
+        # overwrite the manual refresh, despite the one-hour interval.
+        await expect("Mac Model", "Refreshed Mac")
+        history = await asyncio.to_thread(helper.with_suffix(".inventory").read_text)
+        assert history.splitlines() == ["inventory", "refresh"]
         packets.clear()
         await asyncio.wait_for(packets.wait(), timeout=6)
         remove()

@@ -5,6 +5,18 @@ import sys
 import time
 from pathlib import Path
 
+helper = Path(__file__)
+
+
+def wait_for(suffix):
+    signal = helper.with_suffix(suffix)
+    deadline = time.monotonic() + 20
+    while not signal.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Missing test signal: {suffix}")
+        time.sleep(0.01)
+
+
 settings = json.loads(sys.argv[1])
 operation = sys.argv[2]
 assert settings["policy"]["minimum_os"] == "15.0"
@@ -14,7 +26,6 @@ assert "serial_number" not in settings["inventory"]
 assert settings["actions"]["shortcut_0"] == {"shortcut": "Focus & lights"}
 values = {}
 message = "done"
-signal = Path(__file__).with_suffix(".event")
 assert settings["live"] == ["cpu_usage"]
 assert set(settings["watch"]) == {
     "charging",
@@ -23,12 +34,16 @@ assert set(settings["watch"]) == {
     "battery_level",
     "screen_locked",
 }
+if operation in ("inventory", "refresh"):
+    with helper.with_suffix(".inventory").open("a") as history:
+        print(operation, file=history)
+
 if operation == "watch":
 
     def emit(values):
         print(json.dumps({"operation": "watch", "values": values}), flush=True)
 
-    if signal.with_suffix(".stop").exists():
+    if helper.with_suffix(".stop").exists():
         emit(
             {
                 "external_power": False,
@@ -49,15 +64,13 @@ if operation == "watch":
             "volume_level": 42,
         }
     )
-    while not signal.exists():
-        time.sleep(0.01)
+    wait_for(".event")
     emit({"external_power": True})
-    time.sleep(0.5)
+    wait_for(".charge")
     emit({"charging": True})
-    time.sleep(0.5)
+    wait_for(".unavailable")
     emit({"charging": None})
-    while not signal.with_suffix(".stop").exists():
-        time.sleep(0.02)
+    wait_for(".stop")
     sys.exit(0)
 if operation == "inventory":
     values = {
@@ -73,8 +86,8 @@ elif operation == "mute":
     print("malformed")
     sys.exit(0)
 elif operation == "refresh":
-    signal.touch()
-    time.sleep(2)
+    helper.with_suffix(".event").touch()
+    wait_for(".finish")
     values = {"compliant": None, "model": "Refreshed Mac"}
 elif operation == "volume":
     message = "volume " + sys.argv[3]

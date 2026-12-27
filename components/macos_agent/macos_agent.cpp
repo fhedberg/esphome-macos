@@ -34,7 +34,6 @@ void Agent::setup() {
   live_due_ = live_;
   if (live_)
     set_interval(2, live_ms_, [this]() { live_due_ = true; });
-  set_interval(1, inventory_ms_, [this]() { inventory_due_ = true; });
 }
 
 void Volume::control(float value) {
@@ -180,6 +179,9 @@ void Agent::loop() {
     } else if (inventory_due_) {
       inventory_due_ = false;
       current_ = {"inventory"};
+      // Startup already requests inventory. set_interval() would fire again
+      // within seconds and could overwrite a manual refresh.
+      set_timeout(1, inventory_ms_, [this]() { inventory_due_ = true; });
     } else if (live_due_) {
       live_due_ = false;
       current_ = {"live"};

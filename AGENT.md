@@ -86,8 +86,8 @@ same battery reading.
 CPU, memory, load, disk space, uptime and idle time use timed samples
 (`update_interval`, 5s–1h, default 30s). Individual properties also use
 this interval if the Mac or device lacks a supported notification.
-Inventory runs at startup and on a separate timer (`inventory_interval`,
-1min–7d, default 1h). ESPHome may stagger the first timer tick.
+Inventory runs once at startup and repeats after each `inventory_interval`
+(1min–7d, default 1h). Manual refreshes leave that schedule unchanged.
 `agent_healthy` reflects successful helper jobs and listener health. A missing battery,
 unreadable plist or unavailable OS feature can still leave one sensor unknown.
 
